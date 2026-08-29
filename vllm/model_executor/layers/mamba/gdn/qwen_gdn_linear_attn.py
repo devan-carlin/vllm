@@ -925,6 +925,46 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.prefix,
         )
 
+        # One-shot capture of the XPU kernel intermediates for the CPU
+        # reference. Real prefill only (1 < T < 100), layer 0 only.
+        import os as _os
+        import re as _re
+        _m = _re.search(r"layers\.(\d+)\.", self.prefix)
+        _lidx = _m.group(1) if _m else "unknown"
+        if (
+            _os.environ.get("QWEN4EXP_DEBUG_GDN") == "1"
+            and _lidx == "0"
+            and not getattr(self, "_gdn_captured", False)
+            and 1 < num_tokens < 100
+            and core_attn_out.abs().max().item() > 0
+        ):
+            self._gdn_captured = True
+            from vllm.distributed import get_tensor_model_parallel_rank as _tp_rank
+            _r = _tp_rank()
+            torch.save(
+                {
+                    "prefix": self.prefix,
+                    "layer_idx": int(_lidx),
+                    "tp_rank": _r,
+                    "projected_qkvz": projected_states_qkvz.detach().cpu(),
+                    "projected_ba": projected_states_ba.detach().cpu(),
+                    "core_attn_out": core_attn_out.detach().cpu(),
+                    "z": z.detach().cpu(),
+                    "num_k_heads": self.num_k_heads,
+                    "num_v_heads": self.num_v_heads,
+                    "head_k_dim": self.head_k_dim,
+                    "head_v_dim": self.head_v_dim,
+                    "tp_size": self.tp_size,
+                },
+                f"/tmp/qwen4exp_gdn_capture_L{_lidx}_R{_r}.pt",
+            )
+            import sys as _sys
+            print(
+                f"GDN_CAPTURE prefix={self.prefix} T={num_tokens} rank={_r} "
+                f"core={tuple(core_attn_out.shape)} z={tuple(z.shape)}",
+                file=_sys.stderr, flush=True,
+            )
+
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
@@ -932,6 +972,21 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
         z = z.reshape(-1, z.shape[-1])
+        import os as _os
+        if _os.environ.get("QWEN4EXP_DEBUG_ATTN") == "1":
+            import sys as _sys
+            _g = globals()
+            _c = _g.get("_gdn_z_dbg", 0)
+            _g["_gdn_z_dbg"] = _c + 1
+            if _c < 4:
+                _sg = torch.sigmoid(z.float())
+                print(
+                    f"GDN_Z_DBG z_mean={z.float().mean().item():.4f} "
+                    f"z_min={z.float().min().item():.4f} z_max={z.float().max().item():.4f} "
+                    f"sig_mean={_sg.mean().item():.6f} sig_min={_sg.min().item():.6f} "
+                    f"core_absmax={core_attn_out.float().abs().max().item():.6f}",
+                    file=_sys.stderr, flush=True,
+                )
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = core_attn_out.flatten(-2)  # ... h d -> ... (h d)

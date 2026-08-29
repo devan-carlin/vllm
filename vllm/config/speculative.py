@@ -58,6 +58,7 @@ MTPModelTypes = Literal[
     "hy_v3_mtp",
     "gemma4_mtp",
     "inkling_mtp",
+    "qwen4_exp_mtp",
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
@@ -481,6 +482,28 @@ class SpeculativeConfig:
                 {"n_predict": n_predict, "architectures": ["NemotronHMTPModel"]}
             )
 
+        if hf_config.model_type == "qwen4_exp":
+            hf_config.model_type = "qwen4_exp_mtp"
+        if hf_config.model_type == "qwen4_exp_mtp":
+            tc = getattr(hf_config, "text_config", None)
+            n_predict = getattr(hf_config, "mtp_num_hidden_layers", None)
+            if n_predict is None and tc is not None:
+                n_predict = getattr(tc, "mtp_num_hidden_layers", 1)
+            if n_predict is None:
+                n_predict = 1
+            # Promote hyper-connection fields to the top level so the MTP
+            # drafter can size its wide-state hidden buffer
+            # (hc_count * hidden_size). They live under text_config in the
+            # checkpoint config.
+            if tc is not None:
+                for _k in ("hc_count", "hc_lowrank"):
+                    if getattr(hf_config, _k, None) is None and getattr(
+                        tc, _k, None
+                    ) is not None:
+                        setattr(hf_config, _k, getattr(tc, _k))
+            hf_config.update(
+                {"n_predict": n_predict, "architectures": ["Qwen4ExpMTP"]}
+            )
         if hf_config.model_type == "qwen3_next":
             hf_config.model_type = "qwen3_next_mtp"
         if hf_config.model_type == "qwen3_next_mtp":

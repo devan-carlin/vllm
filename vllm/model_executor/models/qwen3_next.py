@@ -112,6 +112,9 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         self.ep_rank = get_ep_group().rank_in_group
         self.ep_size = self.ep_group.size()
         self.n_routed_experts = config.num_experts
+        # Debug: remember prefix + layer index for the MoE capture hook.
+        self._moe_prefix = prefix
+        self._moe_layer_idx = extract_layer_index(prefix)
 
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
 
@@ -207,12 +210,14 @@ class Qwen3NextSparseMoeBlock(nn.Module):
 
         if self.experts.is_internal_router:
             # In this case, the gate/router runs inside the MoERunner class
+            _dbg_router_logits = None
             final_hidden_states = self.experts(
                 hidden_states=hidden_states, router_logits=hidden_states
             )
         else:
             # router_logits: (num_tokens, n_experts)
             router_logits, _ = self.gate(hidden_states)
+            _dbg_router_logits = router_logits
             final_hidden_states = self.experts(
                 hidden_states=hidden_states, router_logits=router_logits
             )
@@ -222,6 +227,40 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                 final_hidden_states, 0
             )
             final_hidden_states = final_hidden_states[:num_tokens]
+
+        # Debug: capture one MoE layer's I/O + router logits for the EP test.
+        import os as _os
+        if (
+            _os.environ.get("QWEN4EXP_DEBUG_MOE") == "1"
+            and self._moe_layer_idx == int(_os.environ.get("QWEN4EXP_MOE_LAYER", "2"))
+            and not getattr(self, "_moe_captured", False)
+        ):
+            # Only capture a REAL run (profile/dummy runs have zero input).
+            if hidden_states.flatten()[:64].any().item():
+                self._moe_captured = True
+                _rl = (
+                    _dbg_router_logits.detach().cpu()
+                    if _dbg_router_logits is not None
+                    else None
+                )
+                torch.save(
+                    {
+                        "layer_idx": self._moe_layer_idx,
+                        "ep_rank": self.ep_rank,
+                        "ep_size": self.ep_size,
+                        "input": hidden_states.detach().cpu(),
+                        "router_logits": _rl,
+                        "output": final_hidden_states.detach().cpu(),
+                    },
+                    f"/tmp/qwen4exp_moe_capture_rank{self.ep_rank}.pt",
+                )
+                import sys as _sys
+                print(
+                    f"MOE_CAPTURE layer={self._moe_layer_idx} rank={self.ep_rank} "
+                    f"in={tuple(hidden_states.shape)} out={tuple(final_hidden_states.shape)} "
+                    f"router={None if _rl is None else tuple(_rl.shape)}",
+                    file=_sys.stderr, flush=True,
+                )
 
         return final_hidden_states.view(orig_shape)
 
@@ -238,6 +277,7 @@ class Qwen3NextAttention(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        self.prefix = prefix
         self.hidden_size = config.hidden_size
         tp_size = get_tensor_model_parallel_world_size()
         self.total_num_heads = config.num_attention_heads
@@ -390,11 +430,51 @@ class Qwen3NextAttention(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
+        # One-shot capture of the full-attention core (layer 3) for a CPU
+        # reference. Real run only (1 < T < 100).
+        import os as _os
+        import re as _re
+        _m = _re.search(r"layers\.(\d+)\.", self.prefix)
+        _lidx = _m.group(1) if _m else ""
+        _fa_dbg = (
+            _os.environ.get("QWEN4EXP_DEBUG_FA") == "1"
+            and _lidx == "3"
+            and not getattr(self, "_fa_captured", False)
+            and 1 < hidden_states.shape[0] < 100
+        )
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         attn_output = self.attn(q, k, v)
+        attn_before_gate = attn_output
         if gate is not None:
             attn_output = attn_output * torch.sigmoid(gate)
         output, _ = self.o_proj(attn_output)
+        if _fa_dbg:
+            self._fa_captured = True
+            from vllm.distributed import get_tensor_model_parallel_rank as _tp_rank
+            _r = _tp_rank()
+            torch.save(
+                {
+                    "tp_rank": _r,
+                    "hidden_states": hidden_states.detach().cpu(),
+                    "qkv": qkv.detach().cpu(),
+                    "q": q.detach().cpu(),
+                    "k": k.detach().cpu(),
+                    "v": v.detach().cpu(),
+                    "gate": (gate.detach().cpu() if gate is not None else None),
+                    "attn_before_gate": attn_before_gate.detach().cpu(),
+                    "attn_after_gate": attn_output.detach().cpu(),
+                    "output": output.detach().cpu(),
+                    "positions": positions.detach().cpu(),
+                },
+                f"/tmp/qwen4exp_fa_capture_L3_R{_r}.pt",
+            )
+            import sys as _sys
+            print(
+                f"FA_CAPTURE rank={_r} hidden={tuple(hidden_states.shape)} "
+                f"qkv={tuple(qkv.shape)} q={tuple(q.shape)} "
+                f"attn={tuple(attn_before_gate.shape)} out={tuple(output.shape)}",
+                file=_sys.stderr, flush=True,
+            )
         return output
 
 

@@ -970,6 +970,23 @@ class FlashAttentionImpl(AttentionImpl):
             block_table = attn_metadata.block_table
             scheduler_metadata = attn_metadata.scheduler_metadata
 
+            import os as _os
+            if _os.environ.get("QWEN4EXP_DEBUG_ATTN") == "1":
+                import sys as _sys
+                _g = globals()
+                _c = _g.get("_fa_attn_dbg", 0)
+                _g["_fa_attn_dbg"] = _c + 1
+                if _c < 4:
+                    print(
+                        f"FA_ATTN_DBG num_actual={num_actual_tokens} "
+                        f"cu_q={cu_seqlens_q.tolist() if cu_seqlens_q is not None else None} "
+                        f"seq_lens={seqused_k.tolist() if seqused_k is not None else None} "
+                        f"max_q={max_seqlen_q} max_k={max_seqlen_k} "
+                        f"bt_shape={None if block_table is None else tuple(block_table.shape)} "
+                        f"bt_row0={None if block_table is None or block_table.shape[0]==0 else block_table[0][:8].tolist()}",
+                        file=_sys.stderr, flush=True,
+                    )
+
             descale_shape = (cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
 
             q_descale = (
@@ -1107,6 +1124,18 @@ class FlashAttentionImpl(AttentionImpl):
                     mask_mod=rswa_mask_mod_fn or mm_mask_mod,
                     aux_tensors=rswa_aux or mm_aux,
                 )
+                if _os.environ.get("QWEN4EXP_DEBUG_ATTN") == "1":
+                    import sys as _sys
+                    _g2 = globals()
+                    _c2 = _g2.get("_fa_out_dbg", 0)
+                    _g2["_fa_out_dbg"] = _c2 + 1
+                    if _c2 < 4:
+                        print(
+                            f"FA_OUT_DBG out_absmax={output[:num_actual_tokens].float().abs().max().item():.6f} "
+                            f"q_absmax={query[:num_actual_tokens].float().abs().max().item():.6f} "
+                            f"k_absmax={key_cache.float().abs().max().item():.6f}",
+                            file=_sys.stderr, flush=True,
+                        )
                 return output
 
         # Cascade attention (rare case).
